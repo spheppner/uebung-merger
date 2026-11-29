@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 from pathlib import Path
 
 import pymupdf
@@ -53,11 +52,12 @@ from .constants import (
     PREVIEW_PAGE_WIDTH_PX,
 )
 from .documents import load_document, rotate_page
-from .layout import build_output, stacked_gain
-from .model import Pair, Project, Side, Task
+from .layout import arrangement_gains, build_output, is_suggestion
+from .model import Arrangement, Pair, Project, Side, Task
 from .options import LayoutOptions, ScanFilter
 from .scan import HAVE_CV, FilterCache
 from .task_tree import TaskTree
+from .trim import TrimCache, trim_pairs
 from .views import EmptyPane, Overlay, PagesView, PreviewView, SelectView, Tool
 
 # Breiten der Spalten (Aufgaben, Angabe, Lösung, Vorschau) beim Start bzw. wenn
@@ -98,14 +98,28 @@ Aufgabe zwischen Aufgaben = Reihenfolge ändern.</li>
 """
 
 
-def _gain_text(gain: float) -> str:
-    """Menschlich lesbarer Größenvergleich für die Anordnung."""
-    pct = round((gain - 1) * 100)
-    if gain >= 1.15:
-        return f"Lösung ca. {gain:.1f}".replace(".", ",").replace("ca,", "ca.") + "× so groß"
-    if gain > 0.95:
+ARRANGEMENT_NAMES = {
+    Arrangement.SIDE: "Nebeneinander",
+    Arrangement.FLEX: "Flexibel nebeneinander",
+    Arrangement.STACKED: "Untereinander",
+}
+
+
+def _factor_text(factor: float) -> str:
+    """Größenvergleich einer Seite, z. B. "ca. 1,4× so groß"."""
+    if factor >= 1.15:
+        return "ca. " + f"{factor:.1f}".replace(".", ",") + "× so groß"
+    if factor > 0.95:
         return "etwa gleich groß"
-    return f"wäre {abs(pct)} % kleiner"
+    return f"ca. {round((1 - factor) * 100)} % kleiner"
+
+
+def _gain_text(factors: dict[Side, float]) -> str:
+    """Größenvergleich beider Seiten, z. B. "Angabe ca. 1,4× so groß, Lösung etwa gleich groß"."""
+    values = list(factors.values())
+    if len(values) > 1 and max(values) - min(values) < 0.05:
+        return "beide " + _factor_text(values[0])
+    return ", ".join(f"{side.label} {_factor_text(f)}" for side, f in factors.items())
 
 
 def _heading(text: str) -> QLabel:
@@ -171,6 +185,7 @@ class MainWindow(QMainWindow):
         self.pinned_task: int | None = None
         self.options = LayoutOptions()
         self.filter_cache: FilterCache = {}
+        self.trim_cache: TrimCache = {}
         self.preview_regions: list[tuple[int, int, pymupdf.Rect]] = []
         self._show_tasks = True
         self._show_preview = True
@@ -362,6 +377,12 @@ class MainWindow(QMainWindow):
         self.cb_sep = QCheckBox("Trennlinien")
         self.cb_sep.setToolTip("Linie zwischen den Aufgaben")
         self.cb_sep.setChecked(self.options.separator_line)
+        self.cb_trim = QCheckBox("Weißraum kürzen")
+        self.cb_trim.setToolTip(
+            "Schneidet leeren Rand um jeden Ausschnitt (Angabe und Lösung) ab,\n"
+            "sodass der Inhalt größer erscheint. Rechteck großzügig ziehen reicht."
+        )
+        self.cb_trim.setChecked(self.options.auto_trim)
         self.sb_margin = QDoubleSpinBox()
         self.sb_margin.setRange(0, 30)
         self.sb_margin.setSingleStep(1)
@@ -409,12 +430,16 @@ class MainWindow(QMainWindow):
         row0.addWidget(QLabel("Rand:"))
         row0.addWidget(self.sb_margin)
         row1 = QHBoxLayout()
-        row1.addWidget(QLabel("Scan-Filter (Lösung):"))
-        row1.addWidget(self.cmb_filter, 1)
+        row1.addWidget(self.cb_trim)
+        row1.addStretch(1)
+        row2 = QHBoxLayout()
+        row2.addWidget(QLabel("Scan-Filter (Lösung):"))
+        row2.addWidget(self.cmb_filter, 1)
         grid.addLayout(row0, 0, 0)
         grid.addLayout(row1, 1, 0)
-        grid.addWidget(self.row_thresh, 2, 0)
-        grid.addWidget(self.lbl_no_cv, 3, 0)
+        grid.addLayout(row2, 2, 0)
+        grid.addWidget(self.row_thresh, 3, 0)
+        grid.addWidget(self.lbl_no_cv, 4, 0)
 
         if not HAVE_CV:
             self.cmb_filter.setEnabled(False)
@@ -424,6 +449,7 @@ class MainWindow(QMainWindow):
         for sig in (
             self.cb_mid.toggled,
             self.cb_sep.toggled,
+            self.cb_trim.toggled,
             self.sb_margin.valueChanged,
             self.cmb_filter.currentIndexChanged,
             self.sl_thresh.valueChanged,
@@ -469,6 +495,13 @@ class MainWindow(QMainWindow):
         self.btn_side = QToolButton()
         self.btn_side.setText("▯ ▯  Nebeneinander")
         self.btn_side.setToolTip("Angabe links, Lösung rechts")
+        self.btn_flex = QToolButton()
+        self.btn_flex.setText("▯▮  Flexibel")
+        self.btn_flex.setToolTip(
+            "Nebeneinander, aber die Spaltenbreiten passen sich an: Ist eine Seite "
+            "zu hoch und muss schrumpfen, darf die andere die frei gewordene "
+            "Breite nutzen"
+        )
         self.btn_stack = QToolButton()
         self.btn_stack.setText("▭ ▭  Untereinander")
         self.btn_stack.setToolTip(
@@ -476,12 +509,16 @@ class MainWindow(QMainWindow):
         )
         group = QButtonGroup(self)
         group.setExclusive(True)
-        for btn in (self.btn_side, self.btn_stack):
+        for btn in (self.btn_side, self.btn_flex, self.btn_stack):
             btn.setCheckable(True)
             group.addButton(btn)
-        self.btn_side.clicked.connect(lambda: self._strip_stacked(False))
-        self.btn_stack.clicked.connect(lambda: self._strip_stacked(True))
+        self.btn_side.clicked.connect(lambda: self._strip_arrangement(Arrangement.SIDE))
+        self.btn_flex.clicked.connect(lambda: self._strip_arrangement(Arrangement.FLEX))
+        self.btn_stack.clicked.connect(
+            lambda: self._strip_arrangement(Arrangement.STACKED)
+        )
         self.lbl_gain = _muted(QLabel(""))
+        self.lbl_gain.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.chk_solo = QCheckBox("Ohne Lösung (Angabe zentriert)")
         self.chk_solo.clicked.connect(self._strip_solo)
 
@@ -494,13 +531,14 @@ class MainWindow(QMainWindow):
         grid.addWidget(self.lbl_task, 0, 0)
         grid.addWidget(QLabel("Anordnung:"), 0, 1)
         grid.addWidget(self.btn_side, 0, 2)
-        grid.addWidget(self.btn_stack, 0, 3)
-        grid.addWidget(self.lbl_gain, 0, 4)
-        grid.addWidget(self.chk_solo, 0, 5)
+        grid.addWidget(self.btn_flex, 0, 3)
+        grid.addWidget(self.btn_stack, 0, 4)
+        grid.addWidget(self.lbl_gain, 0, 5)
+        grid.addWidget(self.chk_solo, 0, 6)
         grid.addWidget(self.lbl_mark, 1, 0)
-        grid.addWidget(self.chk_rotate, 1, 2, 1, 2)
-        grid.addWidget(self.chk_scan, 1, 4, 1, 2)
-        grid.setColumnStretch(4, 1)
+        grid.addWidget(self.chk_rotate, 1, 2, 1, 3)
+        grid.addWidget(self.chk_scan, 1, 5, 1, 2)
+        grid.setColumnStretch(5, 1)
 
     def _build_toolbar(self) -> None:
         tb = self.addToolBar("Werkzeuge")
@@ -655,6 +693,7 @@ class MainWindow(QMainWindow):
     def _options_changed(self) -> None:
         self.options.mid_line = self.cb_mid.isChecked()
         self.options.separator_line = self.cb_sep.isChecked()
+        self.options.auto_trim = self.cb_trim.isChecked()
         self.options.margin_mm = self.sb_margin.value()
         self.options.scan_filter = self.cmb_filter.currentData()
         self.options.scan_threshold = self.sl_thresh.value() / 100
@@ -689,6 +728,7 @@ class MainWindow(QMainWindow):
         self.selected_task = self.selected_mark = self.pinned_task = None
         self.btn_pin.setChecked(False)
         self.filter_cache.clear()
+        self.trim_cache.clear()
         self.refresh_ui()
 
     def add_files(self, side: Side, paths: list[Path] | None = None) -> None:
@@ -939,9 +979,16 @@ class MainWindow(QMainWindow):
             self.undo_stack.pop()
             self._update_strip()
 
+    def _pairs(self) -> list[Pair]:
+        """Aufgaben fürs Layout; mit Auto-Zuschnitt ohne umgebenden Weißraum."""
+        pairs = self.project.pairs()
+        if self.options.auto_trim:
+            pairs = trim_pairs(pairs, self.docs, self.trim_cache)
+        return pairs
+
     def _task_pair(self, task: Task) -> Pair:
         idx = self.project.tasks.index(task)
-        return self.project.pairs()[idx]
+        return self._pairs()[idx]
 
     def _layout_menu(self, menu: QMenu, task_id: int) -> None:
         """Untermenü "Anordnung" mit Größenvergleich."""
@@ -954,22 +1001,25 @@ class MainWindow(QMainWindow):
             sub.setEnabled(False)
             sub.setTitle(sub.title() + "  (ohne Lösung, zentriert)")
             return
-        gain = stacked_gain(replace(self._task_pair(task), stacked=False), self.options)
-        side_act = sub.addAction("Nebeneinander (Angabe links, Lösung rechts)")
-        side_act.setCheckable(True)
-        side_act.setChecked(not task.stacked)
-        side_act.triggered.connect(lambda _=False: self._do_stacked(task_id, False))
-        label = "Untereinander (Angabe oben, Lösung unten)"
-        if gain is not None:
-            label += "  –  " + _gain_text(gain)
-        st_act = sub.addAction(label)
-        st_act.setCheckable(True)
-        st_act.setChecked(task.stacked)
-        st_act.triggered.connect(lambda _=False: self._do_stacked(task_id, True))
+        gains = arrangement_gains(self._task_pair(task), self.options)
+        labels = {
+            Arrangement.SIDE: "Nebeneinander (Angabe links, Lösung rechts)",
+            Arrangement.FLEX: "Flexibel nebeneinander (Spaltenbreiten passen sich an)",
+            Arrangement.STACKED: "Untereinander (Angabe oben, Lösung unten)",
+        }
+        for arrangement, label in labels.items():
+            if arrangement in gains:
+                label += "  –  " + _gain_text(gains[arrangement])
+            act = sub.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(task.arrangement is arrangement)
+            act.triggered.connect(
+                lambda _=False, a=arrangement: self._do_arrangement(task_id, a)
+            )
 
-    def _do_stacked(self, task_id: int, value: bool) -> None:
+    def _do_arrangement(self, task_id: int, value: Arrangement) -> None:
         self._push_undo()
-        self.project.set_stacked(task_id, value)
+        self.project.set_arrangement(task_id, value)
         self.selected_task = task_id
         self.refresh_ui()
 
@@ -1010,9 +1060,9 @@ class MainWindow(QMainWindow):
 
     # -- Auswahl-Leiste ------------------------------------------------------
 
-    def _strip_stacked(self, value: bool) -> None:
+    def _strip_arrangement(self, value: Arrangement) -> None:
         if self.selected_task is not None:
-            self._do_stacked(self.selected_task, value)
+            self._do_arrangement(self.selected_task, value)
 
     def _strip_solo(self, checked: bool) -> None:
         if self.selected_task is not None:
@@ -1040,6 +1090,7 @@ class MainWindow(QMainWindow):
         )
         widgets = (
             self.btn_side,
+            self.btn_flex,
             self.btn_stack,
             self.chk_solo,
             self.chk_rotate,
@@ -1053,21 +1104,26 @@ class MainWindow(QMainWindow):
         if task is None:
             self.lbl_task.setText("Keine Aufgabe gewählt")
             self.lbl_task.setToolTip("")
+            self.lbl_gain.setToolTip("")
             self.lbl_gain.setText(
                 "Wähle eine Aufgabe oder Markierung (Liste, Dokument oder Vorschau)."
             )
-            for w in (self.btn_side, self.btn_stack, self.chk_solo):
+            for w in (self.btn_side, self.btn_flex, self.btn_stack, self.chk_solo):
                 w.setEnabled(False)
             self.btn_side.setChecked(False)
+            self.btn_flex.setChecked(False)
             self.btn_stack.setChecked(False)
             self.chk_solo.setChecked(False)
         else:
             n = self.project.task_number(task.id)
             self.lbl_task.setText(f"Aufgabe {n}")
-            self.btn_side.setEnabled(not task.solo)
-            self.btn_stack.setEnabled(not task.solo)
-            self.btn_side.setChecked(not task.stacked)
-            self.btn_stack.setChecked(task.stacked)
+            for arrangement, btn in (
+                (Arrangement.SIDE, self.btn_side),
+                (Arrangement.FLEX, self.btn_flex),
+                (Arrangement.STACKED, self.btn_stack),
+            ):
+                btn.setEnabled(not task.solo)
+                btn.setChecked(task.arrangement is arrangement)
             has_loesung = bool(self.project.marks_of(task, Side.LOESUNG))
             self.chk_solo.setChecked(task.solo)
             self.chk_solo.setEnabled(task.solo or not has_loesung)
@@ -1075,16 +1131,20 @@ class MainWindow(QMainWindow):
                 "Diese Aufgabe hat schon eine Lösung." if has_loesung and not task.solo
                 else "Keine Lösung vorgesehen: die Angabe steht allein mittig auf der Seite."
             )
-            gain_text = ""
+            gain_text = tip = ""
             if task.solo:
                 gain_text = "Ohne Lösung entfällt die Anordnung."
             elif task.mark_ids:
-                gain = stacked_gain(
-                    replace(self._task_pair(task), stacked=False), self.options
+                gains = arrangement_gains(self._task_pair(task), self.options)
+                better = {a: f for a, f in gains.items() if is_suggestion(f)}
+                if better:
+                    best = max(better, key=lambda a: max(better[a].values()))
+                    gain_text = f"💡 {ARRANGEMENT_NAMES[best]}: {_gain_text(better[best])}"
+                tip = "\n".join(
+                    f"{ARRANGEMENT_NAMES[a]}: {_gain_text(f)}" for a, f in gains.items()
                 )
-                if gain is not None:
-                    gain_text = "Untereinander: " + _gain_text(gain)
             self.lbl_gain.setText(gain_text)
+            self.lbl_gain.setToolTip(tip)
 
         # Markierung
         if mark is None:
@@ -1264,6 +1324,7 @@ class MainWindow(QMainWindow):
         self.undo_stack.clear()
         self.redo_stack.clear()
         self.filter_cache.clear()
+        self.trim_cache.clear()
         self.views[side].show_document(doc)
         self.refresh_ui()
 
@@ -1281,23 +1342,29 @@ class MainWindow(QMainWindow):
         return result
 
     def _update_layout_hints(self) -> None:
-        """Schlägt in der Liste vor, wo "untereinander" deutlich größer wäre."""
-        pairs = self.project.pairs()
+        """Schlägt in der Liste Anordnungen vor, in denen eine Aufgabe größer wäre."""
+        pairs = self._pairs()
         for i, task in enumerate(self.project.tasks):
             item = self.tree.topLevelItem(i)
-            if item is None or task.solo or task.stacked:
+            if item is None or task.solo:
                 continue
-            if not (task.mark_ids and self.project.marks_of(task, Side.LOESUNG)):
+            better = {
+                a: f
+                for a, f in arrangement_gains(pairs[i], self.options).items()
+                if is_suggestion(f)
+            }
+            if not better:
                 continue
-            gain = stacked_gain(pairs[i], self.options)
-            if gain is not None and gain >= 1.3:
-                item.setText(0, item.text(0) + "   💡")
-                item.setToolTip(
-                    0,
-                    "Untereinander wäre diese Aufgabe größer ("
-                    + _gain_text(gain)
-                    + ").\nUnten in der Leiste: Anordnung → Untereinander",
-                )
+            item.setText(0, item.text(0) + "   💡")
+            lines = [
+                f"• {ARRANGEMENT_NAMES[a]}: {_gain_text(f)}" for a, f in better.items()
+            ]
+            item.setToolTip(
+                0,
+                "Diese Aufgabe könnte größer sein:\n"
+                + "\n".join(lines)
+                + "\nUnten in der Leiste: Anordnung wählen",
+            )
 
     def _update_overlays(self) -> None:
         for side, view in self.views.items():
@@ -1414,7 +1481,7 @@ class MainWindow(QMainWindow):
         return build_output(
             self.docs[Side.ANGABE],
             self.docs[Side.LOESUNG],
-            self.project.pairs(),
+            self._pairs(),
             self.options,
             self.filter_cache,
             regions,

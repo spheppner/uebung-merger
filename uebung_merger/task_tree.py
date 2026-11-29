@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from .constants import COLOR_ANGABE, COLOR_LOESUNG
-from .model import Project, Side
+from .model import Arrangement, Project, Side
 
 ROLE_KIND = Qt.ItemDataRole.UserRole
 ROLE_ID = Qt.ItemDataRole.UserRole + 1
@@ -140,8 +140,10 @@ class TaskTree(QTreeWidget):
             title = f"Aufgabe {n}"
             if task.id == pinned_task:
                 title = "◉ " + title
-            if task.stacked and not task.solo:
+            if task.arrangement is Arrangement.STACKED and not task.solo:
                 title += "   ⇵ untereinander"
+            elif task.arrangement is Arrangement.FLEX and not task.solo:
+                title += "   ⇔ flexibel"
             if task.solo:
                 title += "   ◎ ohne Lösung, zentriert"
             elif not task.mark_ids:

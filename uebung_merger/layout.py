@@ -8,7 +8,7 @@ import pymupdf
 
 from .constants import MM
 from .documents import is_raster_clip
-from .model import Clip, Pair, Side
+from .model import Arrangement, Clip, Pair, Side
 from .options import LayoutOptions, ScanFilter
 from .scan import HAVE_CV, FilterCache, filtered_clip_png, raster_clip_jpeg
 
@@ -70,6 +70,7 @@ class _Row:
     height: float
     two_columns: bool  # nur dann läuft die Mittellinie durch
     divider: tuple[float, float, float] | None = None  # (x0, x1, y) Angabe/Lösung
+    mid_x: float | None = None  # Mittellinie abseits der Seitenmitte (flexible Spalten)
 
 
 def _place_column(
@@ -81,6 +82,13 @@ def _place_column(
     scale: float,
     opt: LayoutOptions,
 ) -> tuple[list[_Placed], float]:
+    """Setzt die Ausschnitte einer Spalte untereinander.
+
+    Die Höhen in `pieces` gelten für die Referenzbreite von `_stack`; `scale`
+    ist das Verhältnis von `width` zu dieser Referenzbreite. Auch der Abstand
+    zwischen den Ausschnitten wird mitskaliert, sodass die Spalte genau
+    `total * scale` hoch ist.
+    """
     placed: list[_Placed] = []
     for piece in pieces:
         ph = piece.height * scale
@@ -89,10 +97,43 @@ def _place_column(
     return placed, y
 
 
+def _fit(total: float, limit: float) -> float:
+    """Maßstab (höchstens 1), mit dem eine Spalte der Höhe `total` in `limit` passt."""
+    return 1.0 if total <= limit else limit / total
+
+
+def _flex_widths(
+    t_angabe: float, t_loesung: float, geo: _Geometry, opt: LayoutOptions
+) -> tuple[float, float]:
+    """Spaltenbreiten (Angabe, Lösung) für die flexible Anordnung.
+
+    Eine Spalte der Breite w ist `t * w / col_w` hoch, wobei t ihre Höhe bei
+    Standardbreite ist. Sie passt also auf eine Seite, solange
+    w <= cap = col_w * usable_h / t. Beide Spalten teilen sich zusammen
+    2 * col_w Breite (nutzbare Breite ohne die beiden Abstände zur Mittellinie).
+
+    Ausgangspunkt ist, was jede Spalte allein bräuchte: min(cap, col_w). Bleibt
+    dabei Breite übrig, weil die andere Spalte zu hoch ist und schrumpfen muss,
+    darf die Spalte, die noch Luft nach oben hat, hineinwachsen - höchstens bis
+    zu ihrer Seitenhöhe (cap) und bis `flex_max_ratio` * col_w.
+    """
+    col = geo.col_w
+    limit = col * max(1.0, opt.flex_max_ratio)
+    caps = [col * geo.usable_h / t for t in (t_angabe, t_loesung)]
+    base = [min(c, col) for c in caps]
+    free = 2 * col - sum(base)
+    wa, wl = (min(c, b + free, limit) for c, b in zip(caps, base))
+    return wa, wl
+
+
 def _row_layout(pair: Pair, opt: LayoutOptions, geo: _Geometry) -> _Row | None:
     """Berechnet, wo die Ausschnitte einer Aufgabe innerhalb ihrer Zeile liegen.
 
-    Nebeneinander: Angabe links, Lösung rechts, je Spaltenbreite.
+    Nebeneinander: Angabe links, Lösung rechts, je in einer Spaltenbreite. Ist
+        eine Spalte zu hoch für die Seite, wird nur sie verkleinert; die andere
+        behält ihre Größe. Eine verkleinerte Spalte steht mittig in ihrer Hälfte.
+    Flexibel nebeneinander: wie oben, aber freigewordene Breite geht an die
+        andere Spalte (siehe _flex_widths); die Mittellinie wandert mit.
     Untereinander: Angabe oben, Lösung darunter, beide gleich breit über die
         ganze Seitenbreite; ist das zu hoch, wird beides gemeinsam so weit
         verkleinert, dass die Aufgabe auf eine Seite passt (zentriert).
@@ -105,19 +146,19 @@ def _row_layout(pair: Pair, opt: LayoutOptions, geo: _Geometry) -> _Row | None:
         pieces, total = _stack(pair.clips(side), geo.col_w, opt)
         if total <= 0:
             return None
-        s = min(1.0, geo.usable_h / total)
+        s = _fit(total, geo.usable_h)
         x = (geo.w - geo.col_w * s) / 2
         placed, _ = _place_column(side, pieces, x, 0, geo.col_w * s, s, opt)
         return _Row(placed, total * s, two_columns=False)
 
-    if pair.stacked:
+    if pair.arrangement is Arrangement.STACKED:
         a_pieces, a_total = _stack(pair.angabe, geo.full_w, opt)
         l_pieces, l_total = _stack(pair.loesung, geo.full_w, opt)
         inner = opt.row_gap_pt if a_pieces and l_pieces else 0.0
         total = a_total + inner + l_total
         if total <= 0:
             return None
-        s = min(1.0, geo.usable_h / total)
+        s = _fit(total, geo.usable_h)
         width = geo.full_w * s
         x = (geo.w - width) / 2
         placed, y = _place_column(Side.ANGABE, a_pieces, x, 0, width, s, opt)
@@ -129,36 +170,88 @@ def _row_layout(pair: Pair, opt: LayoutOptions, geo: _Geometry) -> _Row | None:
         return _Row(placed + more, total * s, two_columns=False, divider=divider)
 
     stacks = {side: _stack(pair.clips(side), geo.col_w, opt) for side in Side}
-    row_h = max(total for _, total in stacks.values())
-    if row_h <= 0:
+    totals = {side: total for side, (_, total) in stacks.items()}
+    if max(totals.values()) <= 0:
         return None
-    s = min(1.0, geo.usable_h / row_h)
-    xs = {Side.ANGABE: geo.m, Side.LOESUNG: geo.w / 2 + opt.gutter_pt}
+
+    flex = pair.arrangement is Arrangement.FLEX and all(t > 0 for t in totals.values())
+    if flex:
+        wa, wl = _flex_widths(totals[Side.ANGABE], totals[Side.LOESUNG], geo, opt)
+        widths = {Side.ANGABE: wa, Side.LOESUNG: wl}
+        free = 2 * geo.col_w - wa - wl
+        x0 = geo.m + free / 2  # beide Spalten samt Mittellinie mittig auf der Seite
+        xs = {Side.ANGABE: x0, Side.LOESUNG: x0 + wa + 2 * opt.gutter_pt}
+        mid_x = x0 + wa + opt.gutter_pt
+    else:
+        widths = {side: geo.col_w * _fit(t, geo.usable_h) for side, t in totals.items()}
+        halves = {Side.ANGABE: geo.m, Side.LOESUNG: geo.w / 2 + opt.gutter_pt}
+        xs = {side: halves[side] + (geo.col_w - widths[side]) / 2 for side in Side}
+        mid_x = geo.w / 2
+
     placed = []
-    for side, (pieces, _) in stacks.items():
-        p, _ = _place_column(side, pieces, xs[side], 0, geo.col_w * s, s, opt)
+    height = 0.0
+    for side, (pieces, total) in stacks.items():
+        s = widths[side] / geo.col_w
+        p, _ = _place_column(side, pieces, xs[side], 0, widths[side], s, opt)
         placed += p
-    return _Row(placed, row_h * s, two_columns=True)
+        height = max(height, total * s)
+    return _Row(
+        placed,
+        height,
+        two_columns=True,
+        mid_x=None if abs(mid_x - geo.w / 2) < 1e-6 else mid_x,
+    )
 
 
-def stacked_gain(pair: Pair, opt: LayoutOptions) -> float | None:
-    """Wie viel größer die Aufgabe untereinander statt nebeneinander erscheint.
+# Eine andere Anordnung gilt als Vorschlag, wenn dadurch eine Seite mindestens so
+# viel größer wird, ohne dass die andere merklich kleiner wird.
+SUGGEST_MIN_GAIN = 1.3
+SUGGEST_MAX_LOSS = 0.8
 
-    Verglichen wird die Breite, in der die Lösung (bzw. ohne Lösung die
-    Angabe) gesetzt wird. 1.6 heißt: untereinander 1,6-mal so groß.
-    None, wenn die Aufgabe leer ist.
+
+def arrangement_gains(
+    pair: Pair, opt: LayoutOptions
+) -> dict[Arrangement, dict[Side, float]]:
+    """Wie groß Angabe und Lösung in den anderen Anordnungen wären.
+
+    Verglichen wird die Breite, in der eine Seite gesetzt wird, mit der
+    aktuellen Anordnung der Aufgabe: 1.6 heißt 1,6-mal so groß. Es kommen nur
+    Seiten vor, die Ausschnitte haben. Leer, wenn es nichts zu vergleichen gibt
+    (leere Aufgabe, ohne Lösung bzw. ohne Angabe: dort ist die Anordnung egal).
     """
+    if pair.centered or not pair.angabe or not pair.loesung:
+        return {}
     geo = _Geometry.of(opt)
-    side = _row_layout(replace(pair, stacked=False, centered=False), opt, geo)
-    stacked = _row_layout(replace(pair, stacked=True, centered=False), opt, geo)
-    if side is None or stacked is None:
-        return None
-    ref = Side.LOESUNG if pair.loesung else Side.ANGABE
 
-    def width(row: _Row) -> float:
-        return next(p.rect.width for p in row.placed if p.side is ref)
+    def widths(arrangement: Arrangement) -> dict[Side, float] | None:
+        row = _row_layout(replace(pair, arrangement=arrangement), opt, geo)
+        if row is None:
+            return None
+        return {
+            side: next(p.rect.width for p in row.placed if p.side is side)
+            for side in Side
+            if pair.clips(side)
+        }
 
-    return width(stacked) / width(side)
+    current = widths(pair.arrangement)
+    if current is None:
+        return {}
+    result: dict[Arrangement, dict[Side, float]] = {}
+    for arrangement in Arrangement:
+        if arrangement is pair.arrangement:
+            continue
+        other = widths(arrangement)
+        if other is not None:
+            result[arrangement] = {s: other[s] / current[s] for s in current}
+    return result
+
+
+def is_suggestion(factors: dict[Side, float]) -> bool:
+    """Ob eine Anordnung mit diesen Größenfaktoren einen Hinweis wert ist."""
+    return (
+        max(factors.values()) >= SUGGEST_MIN_GAIN
+        and min(factors.values()) >= SUGGEST_MAX_LOSS
+    )
 
 
 def _draw_piece(
@@ -265,10 +358,17 @@ def build_output(
                     color=opt.line_color,
                     width=opt.line_width * 0.8,
                 )
-        if not row.two_columns:
+        if not row.two_columns or row.mid_x is not None:
             close_mid_line(band_top)
         elif seg_start is None:
             seg_start = band_top
+        if row.mid_x is not None and opt.mid_line:  # flexible Zeile: eigene Mittellinie
+            page.draw_line(
+                (row.mid_x, band_top),
+                (row.mid_x, min(y + row.height + opt.row_gap_pt / 2, h - m)),
+                color=opt.line_color,
+                width=opt.line_width,
+            )
 
         if regions is not None:
             regions.append(

@@ -26,6 +26,14 @@ class Side(Enum):
         return "A" if self is Side.ANGABE else "L"
 
 
+class Arrangement(Enum):
+    """Wie Angabe und Lösung einer Aufgabe auf der Seite stehen."""
+
+    SIDE = "side"  # Angabe links, Lösung rechts, je halbe Seitenbreite
+    FLEX = "flex"  # nebeneinander, die Spaltenbreiten passen sich an
+    STACKED = "stacked"  # Angabe oben, Lösung unten, ganze Seitenbreite
+
+
 @dataclass(frozen=True)
 class Clip:
     """Ein markierter Ausschnitt einer Quellseite (PDF-Koordinaten)."""
@@ -43,7 +51,7 @@ class Pair:
     angabe: list[Clip] = field(default_factory=list)
     loesung: list[Clip] = field(default_factory=list)
     centered: bool = False  # keine Lösung: Angabe mittig über die Seite
-    stacked: bool = False  # Angabe oben, Lösung darunter, über die ganze Breite
+    arrangement: Arrangement = Arrangement.SIDE
 
     def clips(self, side: Side) -> list[Clip]:
         """Gibt die Ausschnittliste der gewünschten Seite zurück."""
@@ -69,7 +77,7 @@ class Task:
     id: int
     mark_ids: list[int] = field(default_factory=list)
     solo: bool = False  # keine Lösung vorgesehen: Angabe zentriert
-    stacked: bool = False  # Angabe oben, Lösung darunter
+    arrangement: Arrangement = Arrangement.SIDE
 
 
 # Struktur, wie sie die Aufgabenliste nach Drag & Drop liefert:
@@ -229,11 +237,11 @@ class Project:
         task.solo = value
         return True
 
-    def set_stacked(self, task_id: int, value: bool) -> None:
-        """Angabe und Lösung untereinander (True) oder nebeneinander setzen."""
+    def set_arrangement(self, task_id: int, value: Arrangement) -> None:
+        """Setzt, wie Angabe und Lösung einer Aufgabe angeordnet werden."""
         task = self.task(task_id)
         if task is not None:
-            task.stacked = value
+            task.arrangement = value
 
     def set_rotation(self, mark_id: int, value: bool) -> None:
         """Ob die Markierung im Ergebnis um 90° gedreht eingesetzt wird."""
@@ -303,7 +311,7 @@ class Project:
                         task_id,
                         ids,
                         old.solo if old else False,
-                        old.stacked if old else False,
+                        old.arrangement if old else Arrangement.SIDE,
                     )
                 )
             elif ids:
@@ -360,7 +368,7 @@ class Project:
                     for m in self.marks_of(t, Side.LOESUNG)
                 ],
                 centered=t.solo,
-                stacked=t.stacked,
+                arrangement=t.arrangement,
             )
             for t in self.tasks
         ]

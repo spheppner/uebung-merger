@@ -31,10 +31,19 @@ Bedienung:
 
 Anordnung pro Aufgabe:
     Rechtsklick auf die Aufgabe (oder eine ihrer Markierungen) -> "Anordnung":
-    nebeneinander (Standard) oder untereinander (Angabe oben, Lösung unten,
-    über die ganze Seitenbreite). Das Menü zeigt, wie viel größer die Aufgabe
-    untereinander würde; deutlich lohnende Fälle markiert die Liste mit 💡.
-    Untereinander wird so verkleinert, dass die Aufgabe auf eine Seite passt.
+    nebeneinander (Standard), flexibel nebeneinander (Spaltenbreiten passen
+    sich an: wird eine Seite zu hoch und schrumpft, nutzt die andere die frei
+    gewordene Breite) oder untereinander (Angabe oben, Lösung unten, über die
+    ganze Seitenbreite). Das Menü zeigt, wie viel größer jede Seite in den
+    anderen Anordnungen würde; lohnende Fälle markiert die Liste mit 💡 und
+    nennt im Tooltip, was größer ginge. Zu hohe Aufgaben werden so verkleinert,
+    dass sie auf eine Seite passen (nebeneinander nur die zu hohe Seite).
+
+Weißraum kürzen:
+    Schalter über der Vorschau. Schneidet leeren Rand um jeden Ausschnitt
+    (Angabe und Lösung) ab, sodass der Inhalt größer erscheint. Blasse
+    Karolinien und Staub zählen nicht als Inhalt; ein Rechteck darf also
+    großzügig aufgezogen werden.
 
 Aufgaben ohne Lösung:
     Rechtsklick auf die Aufgabe (oder ihre Angabe) -> "Keine Lösung – Angabe

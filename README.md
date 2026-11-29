@@ -23,7 +23,8 @@ Du hast eine Angabe als PDF und die Lösung als PDF oder Handyfoto? Übung Merge
 - **Markieren statt Kopieren** – Aufgaben mit der Maus aufziehen, die n-te Angabe passt automatisch zur n-ten Lösung.
 - **PDFs und Handyfotos** – per Drag & Drop oder Strg+V einfügen, auch mehrere Dateien.
 - **Live-Vorschau** – du siehst sofort, wie das Ergebnis aussieht. Ein Klick darauf wählt die Aufgabe.
-- **Flexible Anordnung** – nebeneinander oder untereinander, mit Größenvergleich. Aufgaben ohne Lösung stehen zentriert.
+- **Flexible Anordnung** – nebeneinander, flexibel nebeneinander (Spaltenbreiten passen sich an) oder untereinander; 💡 in der Liste zeigt, wo eine Aufgabe größer sein könnte, samt Größenvergleich. Aufgaben ohne Lösung stehen zentriert.
+- **Weißraum kürzen** – optional: schneidet leeren Rand um jeden Ausschnitt (Angabe und Lösung) ab, sodass der Inhalt größer erscheint.
 - **Scan-Filter** – macht aus Fotos auf Karopapier saubere Scans (Schatten und Karo verschwinden).
 
 ![Der Editor](docs/screenshot.png)

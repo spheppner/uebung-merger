@@ -22,6 +22,8 @@ class LayoutOptions:
     gutter_pt: float = 8.0  # Abstand jeder Spalte zur Mittellinie
     row_gap_pt: float = 14.0  # Abstand zwischen zwei Aufgaben
     piece_gap_pt: float = 6.0  # Abstand zwischen Ausschnitten derselben Spalte
+    flex_max_ratio: float = 1.5  # flexible Spalte: höchstens so viel breiter als Standard
+    auto_trim: bool = False  # Weißraum um jeden Ausschnitt abschneiden
     mid_line: bool = True
     separator_line: bool = True
     line_color: tuple[float, float, float] = (0.6, 0.6, 0.6)
